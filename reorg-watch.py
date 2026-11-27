@@ -95,6 +95,12 @@ ORPHAN_WINS = 3           # depth-1 reorgs one pool won against others in 24 h
 # of blocks with a 24 h peak of 27.5% (2026-09-13), so 30% is above anything seen so far.
 UNATTRIBUTED_ALERT = 0.30      # solo, unknown and category labels' share of the last 24 h
 UNATTRIBUTED_MIN_BLOCKS = 60   # and at least this many blocks in those 24 h
+# One wallet's part of all block reward in the last 24 h, for a wallet that holds the own
+# address of two or more labels; a wallet behind one label is left to the pool share check
+# above, which counts that label's blocks. Replayed from the fork to 2026-11-27, the largest
+# such wallet peaked at 30.3% of the reward of a 24 h window (2026-09-27), so a third is
+# above anything seen.
+WALLET_SHARE_ALERT = 1 / 3
 BRANCH_ALERT_LEN = 3      # a competing branch at least this long...
 BRANCH_ALERT_GAP = 2      # ...whose tip is within this many blocks of ours, or above it
 AHEAD_NOTE = 2            # crawled peers this many blocks past our tip get a note on the page
@@ -849,26 +855,31 @@ class Rewards:
         for c in self.d["coinbases"].values():
             counts[c["label"]] = counts.get(c["label"], 0) + 1
         groups = self.wallet_groups()
-        for pair, example in self.overlaps().items():
-            if list(pair) in self.d["overlaps"]:
+        # Each pair alerts once. The pairs recorded under the first identity rule, in
+        # "overlaps", were mostly pools joined through their own miners, so this rule keeps
+        # its own list, and its first run records today's pairs without an alert. A pair
+        # that really forms later is then not muted by an old one.
+        quiet = backfill or "overlap_pairs" not in self.d
+        seen = self.d.setdefault("overlap_pairs", [])
+        for pair, tie in self.overlaps(groups).items():
+            if list(pair) in seen:
                 continue
-            self.d["overlaps"].append(list(pair))
-            if not backfill and counts.get(pair[0], 0) >= 100 and counts.get(pair[1], 0) >= 100:
-                events.append({"type": "label_overlap", "level": "ALERT", "labels": list(pair), "shared_address": example,
-                               "blocks": [counts[pair[0]], counts[pair[1]]]})
-        day = [b for b in blocks_meta.values() if b.get("time") and NOW - b["time"] <= 86400]
-        if day:
-            for g in groups:
-                if len(g) < 2:
+            seen.append(list(pair))
+            if not quiet and counts.get(pair[0], 0) >= 100 and counts.get(pair[1], 0) >= 100:
+                events.append({"type": "label_overlap", "level": "ALERT", "labels": list(pair), "shared_address": tie[0],
+                               "addresses": list(tie), "blocks": [counts[pair[0]], counts[pair[1]]]})
+        # The share is of reward, not of blocks: what the wallet's addresses were paid in every
+        # block of the day, whoever found it, over the reward of all of them.
+        take, total, n = self.wallet_shares(groups, NOW - 86400)
+        for g in groups:
+            sats, paid = take.get(g, (0, 0))
+            key = "|".join(sorted(g))
+            if len(g) >= 2 and total and sats >= WALLET_SHARE_ALERT * total and key not in self.d.setdefault("reward_share_alerts", []):
+                self.d["reward_share_alerts"].append(key)
+                if backfill:
                     continue
-                n = sum(1 for b in day if b["pool"] in g)
-                key = "|".join(sorted(g))
-                if n >= len(day) / 3 and key not in self.d.setdefault("share_alerts", []):
-                    self.d["share_alerts"].append(key)
-                    if backfill:
-                        continue
-                    events.append({"type": "wallet_share", "level": "ALERT", "labels": sorted(g), "blocks": n, "of": len(day),
-                                   "share": round(100 * n / len(day), 1)})
+                events.append({"type": "wallet_share", "level": "ALERT", "labels": sorted(g), "share": round(100 * sats / total, 1),
+                               "sats": sats, "of_sats": total, "paid_blocks": paid, "of": n})
         self.save()
         return events
 
@@ -892,58 +903,81 @@ class Rewards:
 
     def identity_addresses(self):
         """Address -> set of labels for which it is the pool's own wallet: paid in at least 90% of
-        that label's blocks (and at least 5). Miners paid directly in a coinbase recur far less."""
-        blocks, seen = {}, {}
+        that label's blocks (and at least 5), counted once per block however many outputs it has,
+        and taking more than half of the coinbase in more than half of them. A pool that keeps the
+        reward, or a solo miner, pays its own address nearly all of every coinbase. In a pool that
+        pays its miners in the coinbase only a miner doing most of the pool's work can qualify;
+        its other big miners and its fee output are paid in nearly every block too, but a few
+        percent of each or less. Only one address can take more than half of a coinbase, so a
+        label has at most one own address and its name can never tie two wallets together."""
+        blocks, paid, most = {}, {}, {}
         for c in self.d["coinbases"].values():
-            blocks[c["label"]] = blocks.get(c["label"], 0) + 1
-            for spk, _ in c["outs"].values():
-                key = (c["label"], spk)
-                seen[key] = seen.get(key, 0) + 1
+            label = c["label"]
+            blocks[label] = blocks.get(label, 0) + 1
+            by_spk = {}
+            for spk, v in c["outs"].values():
+                by_spk[spk] = by_spk.get(spk, 0) + v
+            half = sum(by_spk.values()) / 2
+            for spk, v in by_spk.items():
+                key = (label, spk)
+                paid[key] = paid.get(key, 0) + 1
+                if v > half:
+                    most[key] = most.get(key, 0) + 1
         out = {}
-        for (label, spk), n in seen.items():
-            if blocks[label] >= 5 and n >= 0.9 * blocks[label]:
+        for (label, spk), n in most.items():
+            if blocks[label] >= 5 and n > blocks[label] / 2 and paid[(label, spk)] >= 0.9 * blocks[label]:
                 out.setdefault(spk_to_address(bytes.fromhex(spk)) or spk, set()).add(label)
         return out
 
     def wallet_groups(self):
         """Labels merged by shared wallet: one identity address paid under several names, or identity
-        addresses co-spent in one cluster. Returns {frozenset(labels): example address}."""
-        ident = self.identity_addresses()
-        parent, example = {}, {}
+        addresses co-spent in one cluster. Returns {frozenset(labels): (own, addresses)}: own maps
+        each label to its own address, addresses is the whole wallet (those addresses and every
+        address spent together with them). A label with no own address is in no wallet."""
+        clusters = self.clusters()
+        root = {a: r for r, members in clusters.items() for a in members}
+        own = {l: a for a, ls in self.identity_addresses().items() for l in ls}  # one per label
+        by_root = {}
+        for l, a in own.items():
+            by_root.setdefault(root.get(a, a), set()).add(l)
+        return {frozenset(ls): ({l: own[l] for l in ls}, clusters.get(r, {r})) for r, ls in by_root.items()}
 
-        def find(x):
-            parent.setdefault(x, x)
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        def union(labels, addr):
-            labels = sorted(labels)
-            for l in labels[1:]:
-                parent[find(labels[0])] = find(l)
-            for l in labels:
-                example.setdefault(l, addr)
-        for a, ls in ident.items():
-            union(ls, a)
-        for members in self.clusters().values():
-            ls = {l for a in members if a in ident for l in ident[a]}
-            if len(ls) > 1:
-                union(ls, sorted(m for m in members if m in ident)[0])
-        groups = {}
-        for l in {c["label"] for c in self.d["coinbases"].values()}:
-            groups.setdefault(find(l), set()).add(l)
-        return {frozenset(g): example.get(sorted(g)[0], "") for g in groups.values()}
-
-    def overlaps(self):
-        """Pairs of named labels that share a wallet -> example address."""
+    def overlaps(self, groups=None):
+        """Pairs of named labels that share a wallet -> the two labels' own addresses, which tie
+        them: one address paid under both names, or two addresses spent together."""
         found = {}
-        for g, addr in self.wallet_groups().items():
+        for g, (own, _) in (self.wallet_groups() if groups is None else groups).items():
             ls = sorted(l for l in g if named(l))
             for i in range(len(ls)):
                 for j in range(i + 1, len(ls)):
-                    found[(ls[i], ls[j])] = addr
+                    found[(ls[i], ls[j])] = (own[ls[i]], own[ls[j]])
         return found
+
+    def wallet_shares(self, groups, since=None):
+        """Each wallet's take of the block reward: the coinbase outputs' value (subsidy plus fees)
+        paid to its addresses in every block, whoever found it, and how many blocks paid it
+        anything at all. Counts coinbases with header time at or after `since`, or all of them.
+        Returns ({labels: [sats, blocks]}, sats of all blocks, number of blocks)."""
+        owner = {a: g for g, (_, addrs) in groups.items() for a in addrs}
+        addr_of, take = {}, {}
+        total = n = 0
+        for c in self.d["coinbases"].values():
+            if since is not None and (c.get("t") or 0) < since:
+                continue
+            n += 1
+            hit = set()
+            for spk, v in c["outs"].values():
+                total += v
+                a = addr_of.get(spk)
+                if a is None:
+                    a = addr_of[spk] = spk_to_address(bytes.fromhex(spk)) or spk
+                g = owner.get(a)
+                if g is not None:
+                    take.setdefault(g, [0, 0])[0] += v
+                    hit.add(g)
+            for g in hit:
+                take[g][1] += 1
+        return take, total, n
 
     def summary(self, tip):
         """Per label: blocks, what was mined, and what happened to it. A coinbase with one or two
@@ -1085,11 +1119,14 @@ def md_for(e):
                 f"- Our tip {e['our_tip']}, {e['explorer']} tip {e['explorer_tip']}\n\n")
     if t == "label_overlap":
         nb = e.get("blocks", ["?", "?"])
+        a = e.get("addresses") or [e.get("shared_address", "?")] * 2
+        tie = f"both pay `{a[0]}`" if a[0] == a[1] else f"their own addresses `{a[0]}` and `{a[1]}` are spent together"
         return (f"## {ts()} - one wallet behind two pool names: {e['labels'][0]} and {e['labels'][1]}\n"
-                f"- {nb[0]} and {nb[1]} blocks since the fork; shared or co-spent address `{e.get('shared_address', '?')}`\n\n")
+                f"- {nb[0]} and {nb[1]} blocks since the fork; {tie}\n\n")
     if t == "wallet_share":
-        return (f"## {ts()} - one wallet mined {e['share']}% of the last 24 hours\n"
-                f"- {e['blocks']} of {e['of']} blocks under the labels {', '.join(e['labels'])}\n\n")
+        return (f"## {ts()} - one wallet was paid {e['share']}% of the block reward of the last 24 hours\n"
+                f"- {e['sats'] / 1e8:.2f} of {e['of_sats'] / 1e8:.2f} BTC; {e['paid_blocks']} of the {e['of']} blocks paid it, at any fraction\n"
+                f"- It holds the own address of {', '.join(e['labels'])}\n\n")
     if t == "reward_sweep":
         who = ", ".join(f"{k} {v / 1e8:.3f} BTC" for k, v in e["labels"].items())
         return (f"## {ts()} - reward movement of {e['btc']:.3f} BTC at height {e['height']}\n"
@@ -1116,15 +1153,24 @@ def line_for(e):
         return f"INFO reward sweep {e['btc']:.2f} BTC at {e['height']}: {e['n_cb']} coinbase outputs -> {e['n_out']} output(s); {who}"
     if t == "label_overlap":
         nb = e.get("blocks", ["?", "?"])
-        return f"ALERT one wallet behind both {e['labels'][0]} ({nb[0]} blocks) and {e['labels'][1]} ({nb[1]} blocks); address {e.get('shared_address', '?')[:16]}.."
+        a = e.get("addresses") or [e.get("shared_address", "?")] * 2
+        tie = f"address {a[0][:16]}.." if a[0] == a[1] else f"addresses {a[0][:16]}.. and {a[1][:16]}.. spent together"
+        return f"ALERT one wallet behind both {e['labels'][0]} ({nb[0]} blocks) and {e['labels'][1]} ({nb[1]} blocks); {tie}"
     if t == "pool_share_high":
         return f"ALERT {e['pool']} found {e['share']}% of the last {e['hours']} h ({e['blocks']}/{e['of']} blocks)"
     if t == "block_rate_step":
         return f"ALERT block pace {e['ratio']}x the prior day: {e['blocks_6h']} blocks in 6 h against {e['expected_6h']} expected"
     if t == "orphan_wins":
         return f"ALERT {e['pool']} won {e['wins']} depth-1 reorgs against other pools in {e['hours']} h"
+    if t == "wallet_share" and "paid_blocks" in e:
+        return (f"ALERT one wallet was paid {e['share']}% of all block reward in the last 24 h ({e['sats'] / 1e8:.2f} of "
+                f"{e['of_sats'] / 1e8:.2f} BTC); {e['paid_blocks']} of the {e['of']} blocks paid it, at any fraction. "
+                f"It holds the own address of {', '.join(e['labels'])}")
     if t == "wallet_share":
-        return f"ALERT one wallet mined {e['share']}% of the last 24 h ({e['blocks']}/{e['of']} blocks) under labels {', '.join(e['labels'])}"
+        # Logged before the check measured reward: it added up every block found under the
+        # labels it had tied to one wallet, whatever part of each block the wallet was paid.
+        return (f"ALERT {e['share']}% of the blocks in the 24 h before it ({e['blocks']}/{e['of']}) were found under labels an "
+                f"earlier rule tied to one wallet: {', '.join(e['labels'])}. A block count, not the wallet's share of the reward")
     if t == "unattributed_share":
         base = f"; prior week {e['baseline_share']}%" if e.get("baseline_share") is not None else ""
         return (f"ALERT blocks no pool name claims: {e['share']}% of the last {e['hours']} h ({e['blocks']}/{e['of']} blocks "
@@ -1198,10 +1244,14 @@ TIPS = {
     "moved_pct": "Moved divided by matured. 100 percent means every spendable reward has left the coinbase address.",
     "held": "The pool's own rewards not yet moved, including ones not yet mature. A pool that pays its miners in the coinbase holds nothing of theirs; what it holds is its own output, if it takes one.",
     "last_move": "Header time of the latest transaction spending this pool's coinbase outputs, and its shape: payout has 3 or more outputs, sweep gathers several rewards into 1 or 2 outputs, transfer moves one reward to 1 or 2 outputs.",
-    "wallet": "Labels merged into one wallet when the same pool address is paid in at least 90 percent of the blocks of both labels, or when pool addresses of both labels are spent together in one transaction, which means one key holder. A pool that lets miners write their own tag shows up here as one wallet with many labels.",
-    "wallet_labels": "The other labels whose blocks this wallet collected.",
-    "wallet24": "Blocks in the last 24 hours across every label in this wallet.",
-    "wallet_fork": "Blocks since the fork across every label in this wallet.",
+    "wallet": "A label's own address is paid in at least 90 percent of its blocks and takes more than half of the reward in more than half of them, the way a pool that keeps the reward or a solo miner is paid. A miner paid a few percent of nearly every block of a pool that pays in the coinbase is not the pool, and neither is a fee output, so neither counts. A wallet is that address and every address spent together with it in one transaction, which means one key holder; an exchange holding many people's coins is one key holder too. Labels whose own addresses are in one wallet are merged.",
+    "wallet_labels": "The other labels whose own address is in this wallet.",
+    "wallet_share": "A wallet's reward share is what its addresses were paid in every block, whoever found it, divided by the reward of all blocks in the same time. Reward is the coinbase outputs' value: subsidy plus fees. Blocks paid counts the blocks whose coinbase paid the wallet anything, at any fraction.",
+    "wallet_share24": "Reward paid to this wallet's addresses in the last 24 hours, in every block whoever found it, divided by the reward of all blocks in those 24 hours. Reward is the coinbase outputs' value: subsidy plus fees.",
+    "wallet_paid24": "Blocks in the last 24 hours whose coinbase paid this wallet anything, at any fraction of the reward.",
+    "wallet_share_fork": "The same share over every block since the fork at height 961640.",
+    "wallet_paid_fork": "Blocks since the fork whose coinbase paid this wallet anything.",
+    "wallet_alert": "An alert is emailed when one wallet that holds the own address of two or more labels is paid a third or more of all block reward in the last 24 hours.",
     "height": "Block height.",
     "time": "Block header time, set by the miner, shown in your browser's time zone (the server's zone without JavaScript).",
     "tags": "The primary and secondary coinbase tags as the gateway wrote them: pool or operator first, then the miner's own tag.",
@@ -2920,25 +2970,27 @@ def render_html(path, sd, st):
             who = ", ".join(f"{E(k)} {v / 1e8:.3f}" for k, v in sorted(x["labels"].items(), key=lambda kv: -kv[1]))
             move_rows += (f"<tr><td class=t>{tt(x['t'], 'short')}</td><td class=n>{x['h']}</td><td>{who}</td><td class=n>{x['cb_sats'] / 1e8:.3f}</td>"
                           f"<td class=n>{x['n_cb']}</td><td class=n>{x['n_out']}</td><td>{tipped(x['kind'], KIND_TIPS.get(x['kind'], ''))}</td></tr>")
+        # The same wallets and the same reward share the wallet_share alert uses.
         groups = rw.wallet_groups()
         since = {}
         for c in rw.d["coinbases"].values():
             since[c["label"]] = since.get(c["label"], 0) + 1
-        total_since = sum(since.values()) or 1
+        take24, sats24, n24 = rw.wallet_shares(groups, now - 86400)
+        take_f, sats_f, n_f = rw.wallet_shares(groups)
         wrows = []
         for g in groups:
-            n24 = sum(1 for b in day if b["pool"] in g)
-            nsf = sum(since.get(l, 0) for l in g)
-            primary = max(g, key=lambda l: since.get(l, 0))
-            wrows.append((n24, nsf, primary, sorted(g, key=lambda l: -since.get(l, 0))))
+            s24, p24 = take24.get(g, (0, 0))
+            sf, pf = take_f.get(g, (0, 0))
+            ls = sorted(g, key=lambda l: (-since.get(l, 0), l))  # by blocks, then name, so ties keep one order
+            wrows.append((s24, sf, p24, pf, ls[0], ls))
         wrows.sort(key=lambda r: (-r[0], -r[1]))
-        for n24, nsf, primary, ls in wrows[:12]:
+        for s24, sf, p24, pf, primary, ls in wrows[:12]:
             others = ", ".join(E(l) for l in ls if l != primary)
-            wallet_rows += (f"<tr><td>{E(primary)}</td><td class=note>{others or '-'}</td><td class=n>{n24}</td><td class=n>{100 * n24 / total:.1f}%</td>"
-                            f"<td class=n>{nsf}</td><td class=n>{100 * nsf / total_since:.1f}%</td></tr>")
+            wallet_rows += (f"<tr><td>{E(primary)}</td><td class=note>{others or '-'}</td><td class=n>{100 * s24 / (sats24 or 1):.1f}%</td>"
+                            f"<td class=n>{p24}</td><td class=n>{100 * sf / (sats_f or 1):.1f}%</td><td class=n>{pf}</td></tr>")
         multi = sum(1 for g in groups if len(g) > 1)
-        overlap_text = (f"{len(groups)} wallets behind {sum(len(g) for g in groups)} labels; {multi} wallet(s) carry more than one label. "
-                        "A pool that lets miners put their own tag in the coinbase shows up here as one wallet with many labels.")
+        overlap_text = (f"In the last 24 hours {n24} blocks paid {sats24 / 1e8:.2f} BTC in all. {len(groups)} wallets hold the own address "
+                        f"of {sum(len(g) for g in groups)} labels; {multi} hold more than one.")
         rw_note = (f"{len(rw.d['coinbases'])} coinbases indexed since height {DEFAULT_FLOOR}, {len(rw.d['spends'])} transactions have spent one. "
                    "Moved means a coinbase output was spent: a payout to miners, a consolidation, or a transfer out. "
                    "The chain shows movement, not a sale. Held is mined minus moved and includes immature rewards.")
@@ -3179,10 +3231,10 @@ html.js section.tab {{ display: none; }}
 <tr>{th("Hour", "hour")}{th("Blocks", "blocks24", "n")}{hour_heads}</tr>
 {rows_hours()}
 </table></div>
-<h2>Blocks by wallet</h2>
-<p class="note">Labels merged when they pay the same pool address or their pool addresses are spent together. This is the label-independent view: what one operator's wallet actually collected. {overlap_text}</p>
+<h2>Reward by wallet</h2>
+<p class="note">One row per wallet: a label's own address and every address spent together with it, which means one key holder, though an exchange holding many people's coins is one too. Reward share is the part of all block reward paid to that wallet, in every block whoever found it. Blocks paid counts the blocks whose coinbase paid it anything, at any fraction: a count, not a share. {overlap_text}</p>
 <div class="wrap"><table class="stack">
-<tr>{th("Wallet", "wallet", width="18%")}{th("Other labels in this wallet", "wallet_labels")}{th("Blocks 24 h", "wallet24", "n", "11%")}{th("Share 24 h", "share24", "n", "11%")}{th("Since fork", "wallet_fork", "n", "11%")}{th("Share", "wallet_fork", "n", "11%")}</tr>
+<tr>{th("Wallet", "wallet", width="18%")}{th("Other labels in this wallet", "wallet_labels")}{th("Reward share 24 h", "wallet_share24", "n", "11%")}{th("Blocks paid 24 h", "wallet_paid24", "n", "11%")}{th("Reward share since fork", "wallet_share_fork", "n", "11%")}{th("Blocks paid since fork", "wallet_paid_fork", "n", "11%")}</tr>
 {wallet_rows or "<tr><td colspan=6 class=note>none</td></tr>"}
 </table></div>
 </section>
@@ -3228,7 +3280,7 @@ html.js section.tab {{ display: none; }}
 <li><strong>Reversal risk.</strong> {E(TIPS["risk_table"])} {E(TIPS["risk_monitor"])}</li>
 <li><strong>Choosing a pool.</strong> {E(TIPS["choose_trust_v1"])} {E(TIPS["choose_trust_gw"])} {E(TIPS["choose_datum"])} {E(TIPS["choose_sv1"])} {E(TIPS["choose_claims"])} {E(TIPS["choose_changes"])} {E(TIPS["choose_canary"])}</li>
 <li><strong>Moved and held.</strong> {E(TIPS["moved"])} {E(TIPS["held"])}</li>
-<li><strong>Wallets.</strong> {E(TIPS["wallet"])}</li>
+<li><strong>Wallets.</strong> {E(TIPS["wallet"])} {E(TIPS["wallet_share"])} {E(TIPS["wallet_alert"])}</li>
 <li><strong>Movement shapes.</strong> {E(TIPS["shape"])}</li>
 <li><strong>Header fields.</strong> {E(TIPS["hdr"])}</li>
 <li><strong>Alerts.</strong> {E(TIPS["last_alert"])}</li>

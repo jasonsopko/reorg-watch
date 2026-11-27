@@ -77,18 +77,21 @@ was used. Every BLAKE2b block has three nonce fields by design; per pool the tem
 block (one output kept by the pool, two outputs, or paid directly to miners
 in the coinbase).
 
-It also merges labels that belong to one wallet: labels whose blocks pay the
-same pool address, or whose pool addresses are spent together. A pool that
-lets miners write their own tag into the coinbase shows up as one wallet
-with many labels, which is the honest picture of who built those blocks.
-A pool's address is one paid in at least 90 percent of that label's blocks;
-miners paid directly in a coinbase recur far less and do not count.
+It also merges labels that belong to one wallet. A label's own address is
+paid in at least 90 percent of that label's blocks and takes more than half
+of the coinbase in more than half of them, the way a pool that keeps the
+reward or a solo miner is paid. A miner paid a few percent of nearly every
+block of a pool that pays in the coinbase does not count, and neither does
+a pool's fee output. A wallet is that address and every address spent
+together with it; labels whose own addresses are in one wallet are merged.
+A wallet's reward share is what its addresses were paid in every block,
+whoever found it, over the reward of all blocks.
 
 | Event | Level | Meaning |
 |---|---|---|
 | reward sweep | INFO | At least `--sweep-btc` BTC of rewards (default 10) moved into one or two outputs. |
 | label overlap | ALERT | Two pool names with at least 100 blocks each turn out to share a wallet. |
-| wallet share | ALERT | One wallet with more than one label mined a third or more of the last 24 hours. |
+| wallet share | ALERT | One wallet that holds the own address of two or more labels was paid a third or more of all block reward in the last 24 hours. |
 
 `--no-rewards` turns all of this off.
 
@@ -227,7 +230,7 @@ so the watcher saw a depth-2 reorg against the live chain:
 tabs. Reorgs, the tab the page opens on: node and explorer status, the block
 tree, reversal risk and recent events. Pool share: the share ring, the strip
 of recent blocks, blocks by pool for the last 24 hours with an hourly
-breakdown, and blocks by wallet. Rewards: reward flow since the fork, latest
+breakdown, and reward by wallet. Rewards: reward flow since the fork, latest
 blocks and recent reward movements. Choosing a pool: the hasher-facing table
 and the endpoint survey. Method: how every column was decided, in plain text
 for readers on phones; every column header and classification also says so
